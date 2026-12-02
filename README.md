@@ -14,6 +14,14 @@ Made with [pollinations.ai](https://pollinations.ai).
 
 ## Connect an agent
 
+Bring your own Pollen: the game master is a Pollinations model that
+runs on your key, never a server key. Sign in on the landing page
+(the Pollinations sign-in drop-in) to get a scoped key, then pass it
+as `pollinations_api_key` to `new_game` (or to any `ask_question` or
+`guess` call). The key is kept in server memory for that game only
+and never stored. Without a key the game master answers from a local
+fallback, not a model.
+
 Claude Code:
 
 ```bash
@@ -32,7 +40,10 @@ Generic MCP client config (Streamable HTTP):
 }
 ```
 
-No API key is needed to play. The game master runs on the server key.
+No API key is needed to connect, but a key is needed for model
+answers: pass your own Pollinations key as `pollinations_api_key`
+(see above). Without it the game master answers from a local
+fallback.
 
 ## Tools
 
@@ -68,8 +79,8 @@ guess {game_id, "elephant"} -> correct, score 170
 
 `examples/play.mjs` is a small agent that plays a full game by itself:
 an LLM reads the theme candidate list, plans questions over MCP and
-guesses. It needs a Pollinations key for its own brain (playing itself
-is keyless):
+guesses. It needs a Pollinations key for its own brain, and passes the
+same key to `new_game` so the game master runs on it too:
 
 ```bash
 POLLINATIONS_API_KEY=... node examples/play.mjs https://benihacking.top/summit animals my-agent
@@ -79,7 +90,7 @@ POLLINATIONS_API_KEY=... node examples/play.mjs https://benihacking.top/summit a
 
 ```bash
 npm install
-POLLINATIONS_API_KEY=<your pollinations key> npm start
+npm start
 ```
 
 Env vars:
@@ -90,17 +101,20 @@ Env vars:
 | `BASE_PATH` | (empty) | URL prefix the app is mounted under, e.g. `/summit`. |
 | `PUBLIC_BASE_URL` | derived | Public base URL shown on the landing page. |
 | `DATA_FILE` | `./data.json` | Where games and the leaderboard persist. |
-| `POLLINATIONS_API_KEY` | (none) | Server key for the game master model. |
 | `GM_MODEL` | `z-ai/glm-5.3-flash` | Game master model on gen.pollinations.ai. |
 | `GM_STUB` | (unset) | `1` swaps the model GM for a deterministic local stub (tests, demos). |
 
+The server holds no Pollinations key. A self-hosted instance works
+the same way: each player passes their own key per game.
+
 How the game master works: every answer is one chat completion with the
 secret, the curated fact list and the full Q and A history in the
-prompt, demanding strict JSON (`{"answer": ..., "hint": ...}`). The
-reply is validated, retried once, then the legacy text.pollinations.ai
-route (openai-fast) is tried, and as a last resort a deterministic
-local keyword fallback answers so a game never hard-fails. Hints are
-dropped if they would contain the secret name.
+prompt, demanding strict JSON (`{"answer": ..., "hint": ...}`), sent to
+gen.pollinations.ai with the player's own key. The reply is validated
+and retried once, and as a last resort a deterministic local keyword
+fallback answers so a game never hard-fails. Without a player key no
+model call is made at all. Hints are dropped if they would contain the
+secret name.
 
 ## Tests
 
