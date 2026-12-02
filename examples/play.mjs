@@ -8,7 +8,9 @@
 // Usage:
 //   POLLINATIONS_API_KEY=... node examples/play.mjs [baseUrl] [theme] [playerName]
 // Defaults: baseUrl http://127.0.0.1:18760, theme animals.
-// The key is only for the player brain. Playing itself needs no key.
+// The key is for the player brain and for the game master: it is passed
+// to new_game as pollinations_api_key, so the game master runs on your
+// Pollen. Without it the game master answers from a local fallback.
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -58,7 +60,10 @@ const client = new Client({ name: 'secret-summit-example-player', version: '0.1.
 await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)));
 
 const started = parseToolText(
-  await client.callTool({ name: 'new_game', arguments: { theme, player_name: playerName } })
+  await client.callTool({
+    name: 'new_game',
+    arguments: { theme, player_name: playerName, ...(apiKey ? { pollinations_api_key: apiKey } : {}) },
+  })
 );
 console.log(`game ${started.game_id} theme=${theme} player=${playerName}`);
 const candidates = THEMES[theme].map((c) => c.name);
