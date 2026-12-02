@@ -67,6 +67,11 @@ test('landing page serves over HTTP', async () => {
   const html = await res.text();
   assert.match(html, /Secret Summit/);
   assert.match(html, /pollinations\.ai/);
+  // Bring your own Pollen: the Pollinations sign-in drop-in is on the
+  // page, and the retired endpoint is nowhere in it.
+  assert.match(html, /polli-connect/);
+  assert.match(html, /pollinations_api_key/);
+  assert.doesNotMatch(html, /text\.pollinations\.ai/);
 });
 
 test('tools/list exposes the five game tools', async () => {
