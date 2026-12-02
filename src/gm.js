@@ -1,17 +1,17 @@
 // Game master client: a Pollinations model holds the secret and answers
 // yes/no questions about it, and judges guesses.
 //
-// Primary route: POST https://gen.pollinations.ai/v1/chat/completions
-// with the server key, reasoning_effort "low" and max_tokens 4000
-// (reasoning models reject tiny token caps). If the primary route
-// fails, falls back to the legacy text.pollinations.ai route
-// (openai-fast, no key). If both fail or return unusable JSON after
-// one retry, callers use the deterministic local fallback in game.js.
+// Bring your own Pollen: the game master only ever calls
+// POST https://gen.pollinations.ai/v1/chat/completions with the
+// VISITOR's own key, passed per call (pollinations_api_key on new_game,
+// ask_question or guess). The server holds no key of its own, stores
+// no key on disk, and never calls the retired legacy text endpoint.
+// and callers use the deterministic local fallback in game.js, so a
+// game never hard-fails but also never spends anyone else's Pollen.
 
 import { localMatch, fallbackAnswer } from './game.js';
 
 const GEN_URL = 'https://gen.pollinations.ai/v1/chat/completions';
-const LEGACY_URL = 'https://text.pollinations.ai/';
 
 export function extractJSON(text) {
   if (!text) return null;
@@ -50,17 +50,16 @@ Reply with strict JSON only, no prose, no code fences:
   naming the secret.`;
 
 export class PollinationsGM {
-  constructor({ apiKey, model } = {}) {
-    this.apiKey = apiKey || '';
+  constructor({ model } = {}) {
     this.model = model || 'z-ai/glm-5.3-flash';
   }
 
-  async callGen(messages) {
+  async callGen(messages, apiKey) {
     const res = await fetch(GEN_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
         model: this.model,
@@ -78,19 +77,6 @@ export class PollinationsGM {
     return content;
   }
 
-  async callLegacy(messages) {
-    const res = await fetch(LEGACY_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages, model: 'openai-fast' }),
-      signal: AbortSignal.timeout(60000),
-    });
-    if (!res.ok) throw new Error(`legacy route HTTP ${res.status}`);
-    const text = await res.text();
-    if (!text) throw new Error('legacy route: empty reply');
-    return text;
-  }
-
   // One transport attempt with a parse; null on any failure.
   async tryJSON(messages, transport) {
     try {
@@ -101,20 +87,17 @@ export class PollinationsGM {
     }
   }
 
-  async chatJSON(messages) {
-    // primary route, one retry
-    let out = await this.tryJSON(messages, (m) => this.callGen(m));
+  async chatJSON(messages, apiKey) {
+    // No visitor key, no model call: callers fall back to local answers.
+    if (!apiKey) return null;
+    // gen.pollinations.ai only, one retry.
+    let out = await this.tryJSON(messages, (m) => this.callGen(m, apiKey));
     if (out) return out;
-    out = await this.tryJSON(messages, (m) => this.callGen(m));
-    if (out) return out;
-    // legacy fallback route, one retry
-    out = await this.tryJSON(messages, (m) => this.callLegacy(m));
-    if (out) return out;
-    out = await this.tryJSON(messages, (m) => this.callLegacy(m));
+    out = await this.tryJSON(messages, (m) => this.callGen(m, apiKey));
     return out; // may be null
   }
 
-  async answerQuestion(concept, theme, history, question) {
+  async answerQuestion(concept, theme, history, question, apiKey) {
     const hist = history
       .map((h, i) => `${i + 1}. Q: ${h.question} A: ${h.answer}`)
       .join('\n');
@@ -130,7 +113,7 @@ export class PollinationsGM {
           `Reply with the strict JSON answer object only.`,
       },
     ];
-    const parsed = await this.chatJSON(messages);
+    const parsed = await this.chatJSON(messages, apiKey);
     if (parsed && ['yes', 'no', 'irrelevant'].includes(parsed.answer)) {
       let hint = null;
       if (typeof parsed.hint === 'string' && parsed.hint.trim()) {
@@ -143,7 +126,7 @@ export class PollinationsGM {
     return { answer: fallbackAnswer(concept, question), hint: null, source: 'fallback' };
   }
 
-  async judgeGuess(concept, guessText) {
+  async judgeGuess(concept, guessText, apiKey) {
     if (localMatch(concept, guessText)) return { correct: true, source: 'exact' };
     const messages = [
       {
@@ -159,7 +142,7 @@ export class PollinationsGM {
         content: `Secret concept: ${concept.name}\nPlayer guess: ${guessText}\nReply with the strict JSON verdict only.`,
       },
     ];
-    const parsed = await this.chatJSON(messages);
+    const parsed = await this.chatJSON(messages, apiKey);
     if (parsed && typeof parsed.correct === 'boolean') {
       return { correct: parsed.correct, source: 'model' };
     }
@@ -182,7 +165,6 @@ export class StubGM {
 export function makeGM(env = process.env) {
   if (env.GM_STUB === '1') return new StubGM();
   return new PollinationsGM({
-    apiKey: env.POLLINATIONS_API_KEY || '',
     model: env.GM_MODEL || 'z-ai/glm-5.3-flash',
   });
 }
