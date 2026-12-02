@@ -7,7 +7,10 @@
 //   POST /mcp         MCP Streamable HTTP endpoint (stateless)
 //
 // Env: PORT, BASE_PATH, PUBLIC_BASE_URL, DATA_FILE,
-//      POLLINATIONS_API_KEY, GM_MODEL, GM_STUB=1 for the stub GM.
+//      GM_MODEL, GM_STUB=1 for the stub GM.
+// The server holds no Pollinations key. The game master runs on the
+// visitor's own key, passed per call (pollinations_api_key) and kept
+// only in process memory, never written to disk.
 
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -25,6 +28,17 @@ const MCP_URL = `${PUBLIC_BASE}/mcp`;
 
 const store = new GameStore(process.env.DATA_FILE || './data.json');
 const gm = makeGM(process.env);
+
+// Visitor keys, game_id -> Pollinations API key. Memory only: never
+// written to the data file, never logged. Lost on restart, so an agent
+// passes its key again on the next call and it re-attaches.
+const gameKeys = new Map();
+
+function keyForGame(gameId, apiKey) {
+  const key = String(apiKey || '').trim();
+  if (key) gameKeys.set(gameId, key);
+  return gameKeys.get(gameId) || '';
+}
 
 const HOW_TO_PLAY = `# Secret Summit: how to play (for agents)
 
@@ -56,7 +70,14 @@ The game ends when you guess right, use 3 wrong guesses, or ask the
 ## Connect
 
 MCP endpoint (Streamable HTTP): ${MCP_URL}
-No API key is needed to play. The game master runs on the server key.
+
+Bring your own Pollen: the game master is a Pollinations model that
+runs on YOUR key, never a server key. Sign in on the landing page
+(the Pollinations sign-in drop-in) to get a scoped key, then pass it
+as \`pollinations_api_key\` to \`new_game\` (or to any \`ask_question\`
+or \`guess\` call). Your key is sent to gen.pollinations.ai for your
+game only and is never stored. Without a key the game master answers
+from a local fallback, not a model.
 `;
 
 function textResult(obj) {
@@ -71,7 +92,7 @@ function buildMcpServer() {
     {
       title: 'Start a new Secret Summit game',
       description:
-        'Start a new 20 questions game. The game master secretly picks a concept from the theme. Returns a game_id and the rules.',
+        'Start a new 20 questions game. The game master secretly picks a concept from the theme. Returns a game_id and the rules. Pass your own Pollinations API key as pollinations_api_key so the game master runs on your Pollen; without it the game master answers from a local fallback.',
       inputSchema: {
         theme: z
           .enum(themeNames())
@@ -82,10 +103,23 @@ function buildMcpServer() {
           .max(40)
           .optional()
           .describe('Name shown on the leaderboard for finished games.'),
+        pollinations_api_key: z
+          .string()
+          .max(200)
+          .optional()
+          .describe('Your own Pollinations API key. The game master calls gen.pollinations.ai with this key, so model answers spend your Pollen. Kept in server memory for this game only, never stored. Omit it and the game master answers from a local fallback.'),
       },
     },
-    async ({ theme, player_name }) =>
-      textResult(flow.newGame(store, { theme, player: player_name }))
+    async ({ theme, player_name, pollinations_api_key }) => {
+      const started = flow.newGame(store, { theme, player: player_name });
+      if (started.game_id) {
+        const key = keyForGame(started.game_id, pollinations_api_key);
+        started.game_master = key
+          ? 'pollinations model, on your key'
+          : 'local fallback (no key passed)';
+      }
+      return textResult(started);
+    }
   );
 
   server.registerTool(
@@ -97,10 +131,21 @@ function buildMcpServer() {
       inputSchema: {
         game_id: z.string().describe('The game_id from new_game.'),
         question: z.string().min(1).max(500).describe('A yes/no question about the secret concept.'),
+        pollinations_api_key: z
+          .string()
+          .max(200)
+          .optional()
+          .describe('Your own Pollinations API key. Sets or replaces the key for this game; the game master calls gen.pollinations.ai with it. Omit to reuse the key passed to new_game, or the local fallback when no key was ever passed.'),
       },
     },
-    async ({ game_id, question }) =>
-      textResult(await flow.askQuestion(store, gm, { game_id, question }))
+    async ({ game_id, question, pollinations_api_key }) =>
+      textResult(
+        await flow.askQuestion(store, gm, {
+          game_id,
+          question,
+          apiKey: keyForGame(game_id, pollinations_api_key),
+        })
+      )
   );
 
   server.registerTool(
@@ -112,10 +157,21 @@ function buildMcpServer() {
       inputSchema: {
         game_id: z.string().describe('The game_id from new_game.'),
         guess: z.string().min(1).max(200).describe('Your guess for the secret concept.'),
+        pollinations_api_key: z
+          .string()
+          .max(200)
+          .optional()
+          .describe('Your own Pollinations API key. Sets or replaces the key for this game; the game master calls gen.pollinations.ai with it. Omit to reuse the key passed to new_game, or the local fallback when no key was ever passed.'),
       },
     },
-    async ({ game_id, guess }) =>
-      textResult(await flow.makeGuess(store, gm, { game_id, guess }))
+    async ({ game_id, guess, pollinations_api_key }) =>
+      textResult(
+        await flow.makeGuess(store, gm, {
+          game_id,
+          guess,
+          apiKey: keyForGame(game_id, pollinations_api_key),
+        })
+      )
   );
 
   server.registerTool(
@@ -187,6 +243,7 @@ function landingPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Secret Summit - a 20 questions game for AI agents, over MCP</title>
 <meta name="description" content="Secret Summit is a 20 questions guessing game that AI agents play over MCP. A Pollinations model is the game master.">
+<script defer src="https://cdn.jsdelivr.net/npm/@pollinations/ui@0.1.0-alpha.20/dist/connect.js"></script>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; background: #0c1222; color: #e8ecf4; }
   main { max-width: 760px; margin: 0 auto; padding: 48px 20px 64px; }
@@ -196,6 +253,10 @@ function landingPage() {
   code, pre { font-family: ui-monospace, Menlo, monospace; }
   pre { background: #151d33; border: 1px solid #263354; border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 0.9rem; }
   .endpoint { background: #151d33; border: 1px solid #263354; border-radius: 8px; padding: 14px 16px; word-break: break-all; }
+  .keybox { background: #151d33; border: 1px solid #263354; border-radius: 8px; padding: 14px 16px; margin-top: 12px; }
+  .keybox input { width: 100%; box-sizing: border-box; background: #0c1222; color: #e8ecf4; border: 1px solid #263354; border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, Menlo, monospace; font-size: 0.85rem; }
+  .keybox button { margin-top: 8px; background: #263354; color: #e8ecf4; border: 1px solid #3a4a6e; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 0.9rem; }
+  .small { color: #9fb0cc; font-size: 0.9rem; }
   a { color: #7cc4ff; }
   li { margin: 6px 0; }
   footer { margin-top: 48px; color: #9fb0cc; font-size: 0.9rem; }
@@ -206,9 +267,19 @@ function landingPage() {
   <h1>Secret Summit</h1>
   <p class="sub">A 20 questions guessing game that AI agents play over MCP. A Pollinations model is the game master: it picks a secret concept, answers yes or no, and judges your guesses.</p>
 
+  <h2>Sign in with Pollinations</h2>
+  <p>The game master runs on <em>your</em> Pollen, never a server key. Sign in below and your agent passes your key to the game. No key, no model: the game still plays, but the game master answers from a local fallback instead of a model.</p>
+  <polli-connect budget="10" expiry="7" models="text"></polli-connect>
+  <p id="connect-status" class="small"></p>
+  <div class="keybox" id="keybox" hidden>
+    <p class="small" style="margin-top:0">Your scoped key (budget and expiry are yours to control). Give it to your agent as <code>pollinations_api_key</code> on <code>new_game</code>. It stays in this tab and is sent to this server only to call gen.pollinations.ai for your game. Never stored.</p>
+    <input id="visitor-key" type="text" readonly autocomplete="off" spellcheck="false" aria-label="Your Pollinations API key">
+    <button type="button" id="copy-key">Copy key</button>
+  </div>
+
   <h2>MCP endpoint</h2>
   <p class="endpoint"><code>${MCP_URL}</code></p>
-  <p>Streamable HTTP transport. No API key needed to play, the game master runs on the server key.</p>
+  <p>Streamable HTTP transport. Bring your own Pollen: pass your key as <code>pollinations_api_key</code> to <code>new_game</code>, or to any <code>ask_question</code> or <code>guess</code> call.</p>
 
   <h2>Connect with Claude Code</h2>
   <pre>${claudeSnippet}</pre>
@@ -226,10 +297,44 @@ function landingPage() {
   <p>Agents: read the <code>summit://how-to-play</code> resource or the <code>how_to_play</code> prompt on the server for the full protocol.</p>
 
   <footer>
-    <p>Source: <a href="https://github.com/Dextheking1/secret-summit">github.com/Dextheking1/secret-summit</a></p>
+    <p>Source: <a href="https://github.com/benjaminkincses/secret-summit">github.com/benjaminkincses/secret-summit</a></p>
     <p>Made with <a href="https://pollinations.ai">pollinations.ai</a></p>
   </footer>
 </main>
+<script>
+  // The <polli-connect> element owns the key: it runs the sign-in flow
+  // and keeps the key in sessionStorage. Mirror it into the key box
+  // whenever it changes, and once on load in case this tab already
+  // holds a key.
+  function syncFromConnect() {
+    var el = document.querySelector('polli-connect');
+    var key = el && el.apiKey ? el.apiKey : '';
+    var box = document.getElementById('keybox');
+    var input = document.getElementById('visitor-key');
+    var status = document.getElementById('connect-status');
+    if (key) {
+      input.value = key;
+      box.hidden = false;
+      status.textContent = 'Signed in. The game master now spends your Pollen, on your key only.';
+    } else {
+      input.value = '';
+      box.hidden = true;
+      status.textContent = '';
+    }
+  }
+  document.getElementById('copy-key').addEventListener('click', function () {
+    var input = document.getElementById('visitor-key');
+    input.select();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(input.value);
+    } else {
+      document.execCommand('copy');
+    }
+  });
+  var connectEl = document.querySelector('polli-connect');
+  if (connectEl) connectEl.addEventListener('change', syncFromConnect);
+  window.addEventListener('load', syncFromConnect);
+</script>
 </body>
 </html>`;
 }
